@@ -55,35 +55,45 @@ async function withCleanup(
   }
 }
 
-async function installAttributePolicy(page: Page): Promise<void> {
+async function installAttributePolicy(page: Page, enforced: boolean): Promise<void> {
   const origin = new URL(page.url()).origin;
-
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) console.info('[replay] main frame navigated');
+  });
+  page.on('requestfailed', (request) => {
+    console.info('[replay] request failed', request.resourceType());
+  });
+  
   await page.route('**/*', async (route) => {
     const request = route.request();
-
-    if (
-      !request.isNavigationRequest()
-      || request.frame() !== page.mainFrame()
-      || new URL(request.url()).origin !== origin
-    ) {
+    if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()
+        || new URL(request.url()).origin !== origin) {
       await route.continue();
       return;
     }
-
-    // Preserve browser-visible redirects instead of following them inside fetch.
-    const response = await route.fetch({maxRedirects: 0, timeout: actionTimeout});
-    const headers = response.headers();
-    const isHtml = (headers['content-type'] || '').toLowerCase().includes('text/html');
-
-    if (response.status() >= 200 && response.status() < 300 && isHtml) {
-      // Add a separate enforced policy; preserve existing policies.
-      headers['content-security-policy'] = [
-        headers['content-security-policy'],
-        attributePolicy,
-      ].filter(Boolean).join(', ');
+    
+    let stage = 'fetch';
+    console.info('[replay] fetch:start');
+    try {
+      const response = await route.fetch({maxRedirects: 0, timeout: actionTimeout / 2});
+      const headers = response.headers();
+      const isHtml = (headers['content-type'] || '').toLowerCase().includes('text/html');
+      console.info('[replay] fetch:done', response.status(), isHtml);
+      if (enforced && response.status() >= 200 && response.status() < 300 && isHtml) {
+        headers['content-security-policy'] = [
+          headers['content-security-policy'],
+          attributePolicy,
+          ].filter(Boolean).join(', ');
+      }
+      stage = 'fulfill';
+      console.info('[replay] fulfill:start');
+      await route.fulfill({response, headers});
+      console.info('[replay] fulfill:done');
+    } catch (error) {
+      const category = /CERT|SSL|TLS/i.test(String(error)) ? 'TLS' : 'other';
+      console.error('[replay] error', stage, category, error instanceof Error ? error.name : 'unknown');
+      await route.abort().catch(() => {});
     }
-
-    await route.fulfill({response, headers});
   });
 }
 
@@ -213,7 +223,7 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
         .to.contains(boDashboardPage.pageTitle);
     });
 
-    it('should open Groups and establish the CSP condition', async function () {
+    it('should open Groups', async function () {
       await testContext.addContextItem(this, 'testIdentifier', `openGroups${mode}`, baseContext);
       await boDashboardPage.goToSubMenu(
         page,
@@ -222,17 +232,25 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
       );
       await boCustomerSettingsPage.closeSfToolBar(page);
 
-      if (enforced) {
-        await installAttributePolicy(page);
-      }
-
       await boCustomerSettingsPage.goToGroupsPage(page);
-
+      
       expect(await boCustomerGroupsPage.getPageTitle(page))
         .to.contains(boCustomerGroupsPage.pageTitle);
+    });
+    
+    it('should reload Groups through observed response replay', async function () {
+      await testContext.addContextItem(this, 'testIdentifier', `replaySetup${mode}`, baseContext);
+      await installAttributePolicy(page, enforced);
+      
+      const response = await page.reload({waitUntil: 'commit', timeout: actionTimeout});
+      console.info('[replay] commit', response?.status());
+      await page.waitForLoadState('domcontentloaded', {timeout: actionTimeout});
+      console.info('[replay] DOMContentLoaded');
+      await page.waitForLoadState('load', {timeout: actionTimeout});
+      console.info('[replay] load');
       await checkAttributeCsp(page, enforced);
     });
-
+    
     [false, true].forEach((keyboard: boolean) => {
       it(`should reload Groups using ${keyboard ? 'Enter' : 'the icon'}`, async function () {
         await testContext.addContextItem(this, 'testIdentifier', `refresh${mode}${keyboard}`, baseContext);
