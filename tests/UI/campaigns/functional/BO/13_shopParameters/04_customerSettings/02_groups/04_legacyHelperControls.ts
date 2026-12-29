@@ -22,6 +22,39 @@ const refreshSelector = '#form-group a.js-refresh-list';
 const nameSelector = '#group_form input[id^="name_"]:visible';
 const reductionSelector = '#group_form #reduction';
 
+async function withCleanup(
+  action: () => Promise<void>,
+  cleanup: Array<() => Promise<unknown>>,
+): Promise<void> {
+  const failures: unknown[] = [];
+
+  try {
+    await action();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  for (let index = 0; index < cleanup.length; index++) {
+    try {
+      await cleanup[index]();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  if (failures.length === 1) {
+    throw failures[0];
+  }
+
+  if (failures.length > 1) {
+    const details = failures.map((error) => (
+      error instanceof Error ? error.stack || error.message : String(error)
+    )).join('\n\n');
+
+    throw new AggregateError(failures, details);
+  }
+}
+
 async function installAttributePolicy(page: Page): Promise<void> {
   const origin = new URL(page.url()).origin;
 
@@ -118,7 +151,7 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
     };
   }, {id: canaryId, policy: attributePolicy});
 
-  try {
+  await withCleanup(async () => {
     await page.locator(`#${canaryId}`).click();
 
     if (enforced) {
@@ -140,13 +173,10 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
       inlineRan: !enforced,
       blocked: enforced,
     });
-  } finally {
-    try {
-      await probe.evaluate((state) => state.cleanup());
-    } finally {
-      await probe.dispose();
-    }
-  }
+  }, [
+    () => probe.evaluate((state) => state.cleanup()),
+    () => probe.dispose(),
+  ]);
 }
 
 [false, true].forEach((enforced: boolean) => {
@@ -264,8 +294,9 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
       expect(await nameInput.getAttribute('onkeyup')).to.equal(null);
       expect(await reductionInput.getAttribute('data-update-friendly-url')).to.equal(null);
 
-      const originalValue = await nameInput.inputValue();
-      const probe = await page.evaluateHandle(() => {
+      const probe = await nameInput.evaluateHandle((input: HTMLInputElement) => {
+        const originalValue = input.value;
+        const originalMarker = input.getAttribute('data-update-friendly-url');
         const descriptor = Object.getOwnPropertyDescriptor(window, 'updateFriendlyURL');
 
         if (
@@ -308,15 +339,37 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
 
             return {calls, errors: [...errors]};
           },
+          removeMarker: () => {
+            input.removeAttribute('data-update-friendly-url');
+          },
+          restoreMarker: () => {
+            if (originalMarker === null) {
+              input.removeAttribute('data-update-friendly-url');
+            } else {
+              input.setAttribute('data-update-friendly-url', originalMarker);
+            }
+          },
+          restoreInput: () => {
+            Reflect.set(input, 'value', originalValue);
+          },
           restore: () => {
             Object.defineProperty(window, 'updateFriendlyURL', descriptor);
           },
         };
       });
 
-      try {
+      await withCleanup(async () => {
         expect(await probe.evaluate((state) => state.calibrate()), 'Spy calibration').to.equal(1);
         expect(await probe.evaluate((state) => state.read())).to.deep.equal({calls: 0, errors: []});
+
+        // The same input must stop updating when its marker is absent.
+        await withCleanup(async () => {
+          await probe.evaluate((state) => state.removeMarker());
+          await nameInput.press('Shift');
+          expect(await probe.evaluate((state) => state.read())).to.deep.equal({calls: 0, errors: []});
+        }, [
+          () => probe.evaluate((state) => state.restoreMarker()),
+        ]);
 
         // Negative control: a nontranslated HelperForm input must not call this updater.
         await reductionInput.press('Shift');
@@ -331,25 +384,32 @@ async function checkAttributeCsp(page: Page, enforced: boolean): Promise<void> {
           {key: 'Backspace', calls: 2},
         ];
 
+        await nameInput.focus();
+        let previousCalls = 0;
+
         for (let index = 0; index < cases.length; index++) {
-          await nameInput.press(cases[index].key);
+          await withCleanup(async () => {
+            await page.keyboard.down(cases[index].key);
+            expect(
+              await probe.evaluate((state) => state.read()),
+              `Updater observation before keyup for ${cases[index].key}`,
+            ).to.deep.equal({calls: previousCalls, errors: []});
+          }, [
+            () => page.keyboard.up(cases[index].key),
+          ]);
 
           expect(
             await probe.evaluate((state) => state.read()),
             `Updater observation after ${cases[index].key}`,
           ).to.deep.equal({calls: cases[index].calls, errors: []});
+          previousCalls = cases[index].calls;
         }
-      } finally {
-        try {
-          await probe.evaluate((state) => state.restore());
-        } finally {
-          try {
-            await nameInput.evaluate((input, value) => Reflect.set(input, 'value', value), originalValue);
-          } finally {
-            await probe.dispose();
-          }
-        }
-      }
+      }, [
+        () => probe.evaluate((state) => state.restore()),
+        () => probe.evaluate((state) => state.restoreMarker()),
+        () => probe.evaluate((state) => state.restoreInput()),
+        () => probe.dispose(),
+      ]);
     });
   });
 });
